@@ -6,6 +6,7 @@ import queue
 import shutil
 import subprocess
 import threading
+import urllib.error
 import urllib.request
 import zipfile
 import webbrowser
@@ -18,7 +19,7 @@ try:
 except ImportError:
     HAS_SV_THEME = False
 
-GITHUB_REPO = "igormenin/GenexusLauncher"
+GITHUB_REPO = "igormenin/GxLauncher_Rust_Public"
 
 # Centralized theme and UI color configurations
 # Common Theme Colors
@@ -1046,6 +1047,66 @@ class App(tk.Tk):
         if not manual:
             self.after(3600000, lambda: self.check_for_updates(manual=False))
 
+    def _fetch_latest_release_via_web(self):
+        req = urllib.request.Request(
+            f"https://github.com/{GITHUB_REPO}/releases/latest",
+            headers={'User-Agent': 'GXLauncher-Updater'},
+        )
+        with urllib.request.urlopen(req, timeout=10) as response:
+            final_url = response.geturl()
+
+        if '/releases/tag/' not in final_url:
+            return None
+
+        remote_tag = final_url.rstrip('/').split('/')[-1]
+        asset_url = f"https://github.com/{GITHUB_REPO}/releases/download/{remote_tag}/last_version.zip"
+        head_req = urllib.request.Request(
+            asset_url,
+            method='HEAD',
+            headers={'User-Agent': 'GXLauncher-Updater'},
+        )
+        with urllib.request.urlopen(head_req, timeout=10) as head_res:
+            if head_res.status >= 400:
+                return None
+
+        return remote_tag, asset_url, '', []
+
+    def _fetch_latest_release(self, current_version):
+        url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+        req = urllib.request.Request(url, headers={'User-Agent': 'GXLauncher-Updater'})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as response:
+                data = json.loads(response.read().decode())
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 429):
+                return self._fetch_latest_release_via_web()
+            raise
+
+        remote_tag = data['tag_name']
+        asset_url = next(
+            (a['browser_download_url'] for a in data.get('assets', []) if a['name'] == 'last_version.zip'),
+            None,
+        )
+        if not asset_url:
+            return None
+
+        commits_info = []
+        try:
+            prefix = "v" if remote_tag.lower().startswith('v') else ""
+            current_tag = f"{prefix}{current_version}"
+            compare_api_url = f"https://api.github.com/repos/{GITHUB_REPO}/compare/{current_tag}...{remote_tag}"
+            compare_req = urllib.request.Request(compare_api_url, headers={'User-Agent': 'GXLauncher-Updater'})
+            with urllib.request.urlopen(compare_req, timeout=10) as compare_res:
+                compare_data = json.loads(compare_res.read().decode())
+                for commit_obj in compare_data.get('commits', []):
+                    msg = commit_obj.get('commit', {}).get('message', '').splitlines()
+                    if msg:
+                        commits_info.append(msg[0].strip())
+        except Exception:
+            pass
+
+        return remote_tag, asset_url, data.get('body', ''), commits_info
+
     def _check_updates_worker(self, manual=False):
         def parse_version(v_str):
             try:
@@ -1055,50 +1116,14 @@ class App(tk.Tk):
 
         try:
             current_version = self._get_version()
-            url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
-            
-            req = urllib.request.Request(url)
-            # GitHub exige User-Agent
-            req.add_header('User-Agent', 'GXLauncher-Updater')
-            
-            with urllib.request.urlopen(req) as response:
-                data = json.loads(response.read().decode())
-                remote_version = data['tag_name'].strip('vV')
-                
-                # Comparação inteligente de versão
+            release = self._fetch_latest_release(current_version)
+            if release:
+                remote_tag, asset_url, notes, commits_info = release
+                remote_version = remote_tag.strip('vV')
                 if parse_version(remote_version) > parse_version(current_version):
-                    notes = data.get('body', '')
-                    # Encontra o asset last_version.zip
-                    asset_url = None
-                    for asset in data.get('assets', []):
-                        if asset['name'] == 'last_version.zip':
-                            asset_url = asset['browser_download_url']
-                            break
-                    
-                    if asset_url:
-                        self.update_url = asset_url
-                        
-                        # Tenta obter a lista de commits entre as duas versões
-                        commits_info = []
-                        try:
-                            remote_tag = data['tag_name']
-                            prefix = "v" if remote_tag.lower().startswith('v') else ""
-                            current_tag = f"{prefix}{current_version}"
-                            
-                            compare_api_url = f"https://api.github.com/repos/{GITHUB_REPO}/compare/{current_tag}...{remote_tag}"
-                            compare_req = urllib.request.Request(compare_api_url)
-                            compare_req.add_header('User-Agent', 'GXLauncher-Updater')
-                            with urllib.request.urlopen(compare_req) as compare_res:
-                                compare_data = json.loads(compare_res.read().decode())
-                                for commit_obj in compare_data.get('commits', []):
-                                    msg = commit_obj.get('commit', {}).get('message', '').splitlines()
-                                    if msg:
-                                        commits_info.append(msg[0].strip())
-                        except Exception:
-                            pass
-                            
-                        self.after(0, lambda: UpdateDialog(self, remote_version, notes, commits_info))
-                        return # Sai pois a atualização tem prioridade
+                    self.update_url = asset_url
+                    self.after(0, lambda: UpdateDialog(self, remote_version, notes, commits_info))
+                    return  # Sai pois a atualização tem prioridade
                 
             # Se não houve atualização, verifica se precisa de scan inicial
             if manual:
